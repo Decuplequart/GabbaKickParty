@@ -236,7 +236,7 @@ class MainActivity : ComponentActivity() {
                         .fillMaxWidth()
                         .height(220.dp)
                 ) {
-                    Text("TAP")
+                    Text("GABBA KICK!!!")
                 }
 
                 Spacer(Modifier.height(24.dp))
