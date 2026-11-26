@@ -23,6 +23,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.MutableState
 
 enum class PitchMode {
     SEMITONE,
@@ -35,11 +39,87 @@ class MainActivity : ComponentActivity() {
     external fun nativePlay()
     external fun nativeSetPitch(semitones: Float)
 
+    private val audioLoadedState: MutableState<Boolean> =
+        mutableStateOf(false)
+
+    private val selectedFileNameState: MutableState<String> =
+        mutableStateOf("konnyakick.wav")
+
+    private val audioStatusState: MutableState<String> =
+        mutableStateOf("Loading...")
+
     companion object {
         init {
             System.loadLibrary("native-lib")
         }
     }
+
+    private fun loadWavFromUri(uri: Uri) {
+        try {
+            val wavBytes = contentResolver
+                .openInputStream(uri)
+                ?.use { input ->
+                    input.readBytes()
+                }
+
+            if (wavBytes == null) {
+                audioStatusState.value =
+                    "ファイルを開けませんでした"
+
+                return
+            }
+
+            val loaded = nativeLoadWav(wavBytes)
+
+            if (loaded) {
+                audioLoadedState.value = true
+                selectedFileNameState.value =
+                    getDisplayName(uri) ?: "Selected WAV"
+
+                audioStatusState.value = "Oboe audio ready"
+            } else {
+                audioStatusState.value =
+                    "非対応のWAVです（PCM 16-bitのみ）"
+            }
+        } catch (exception: Exception) {
+            audioStatusState.value =
+                "読み込み失敗: " +
+                        (exception.message ?: "Unknown error")
+        }
+    }
+
+    private fun getDisplayName(uri: Uri): String? {
+        return contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val nameColumn =
+                cursor.getColumnIndex(
+                    OpenableColumns.DISPLAY_NAME
+                )
+
+            if (
+                nameColumn >= 0 &&
+                cursor.moveToFirst()
+            ) {
+                cursor.getString(nameColumn)
+            } else {
+                null
+            }
+        }
+    }
+
+    private val wavPicker =
+        registerForActivityResult(
+            ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                loadWavFromUri(uri)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,9 +130,21 @@ class MainActivity : ComponentActivity() {
                 input.readBytes()
             }
 
-        val audioLoaded = nativeLoadWav(wavBytes)
+        audioLoadedState.value =
+            nativeLoadWav(wavBytes)
+
+        audioStatusState.value =
+            if (audioLoadedState.value) {
+                "Oboe audio ready"
+            } else {
+                "内蔵WAVの読み込みに失敗しました"
+            }
 
         setContent {
+            val audioLoaded = audioLoadedState.value
+            val selectedFileName = selectedFileNameState.value
+            val audioStatus = audioStatusState.value
+
             var pitchMode by remember {
                 mutableStateOf(PitchMode.SEMITONE)
             }
@@ -106,13 +198,31 @@ class MainActivity : ComponentActivity() {
                 verticalArrangement =
                     Arrangement.Center
             ) {
+                Text(text = audioStatus)
+
+                Spacer(Modifier.height(4.dp))
+
                 Text(
-                    text = if (audioLoaded) {
-                        "Oboe audio ready"
-                    } else {
-                        "WAV load failed"
-                    }
+                    text = "Sound: $selectedFileName"
                 )
+
+                Spacer(Modifier.height(12.dp))
+
+                Spacer(Modifier.height(12.dp))
+
+                Button(
+                    onClick = {
+                        wavPicker.launch(
+                            arrayOf(
+                                "audio/wav",
+                                "audio/x-wav",
+                                "audio/*"
+                            )
+                        )
+                    }
+                ) {
+                    Text("Select WAV")
+                }
 
                 Spacer(Modifier.height(16.dp))
 
