@@ -57,7 +57,13 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(PitchMode.SEMITONE)
             }
 
-            var pitchSemitones by remember {
+            // 整数半音
+            var coarseSemitones by remember {
+                mutableFloatStateOf(0f)
+            }
+
+            // 微調整: -100～+100 cent
+            var fineCents by remember {
                 mutableFloatStateOf(0f)
             }
 
@@ -65,35 +71,31 @@ class MainActivity : ComponentActivity() {
                 mutableFloatStateOf(12f)
             }
 
-            fun effectivePitch(): Float {
+            fun totalPitch(): Float {
+                val coarse =
+                    coarseSemitones.roundToInt().toFloat()
+
                 return when (pitchMode) {
                     PitchMode.SEMITONE ->
-                        pitchSemitones
-                            .roundToInt()
-                            .toFloat()
+                        coarse
 
                     PitchMode.FINE ->
-                        pitchSemitones
+                        coarse + fineCents / 100f
                 }
             }
 
-            fun updatePitch(newPitch: Float) {
-                pitchSemitones = when (pitchMode) {
-                    PitchMode.SEMITONE ->
-                        newPitch
-                            .roundToInt()
-                            .toFloat()
-
-                    PitchMode.FINE ->
-                        newPitch
-                }
-
-                nativeSetPitch(effectivePitch())
+            fun sendPitch() {
+                nativeSetPitch(totalPitch())
             }
 
-            val displayedPitch = effectivePitch()
+            val displayedCoarse =
+                coarseSemitones.roundToInt()
+
             val displayedCents =
-                (displayedPitch * 100f).roundToInt()
+                fineCents.roundToInt()
+
+            val displayedTotal =
+                totalPitch()
 
             Column(
                 modifier = Modifier
@@ -116,7 +118,7 @@ class MainActivity : ComponentActivity() {
 
                 Button(
                     onClick = {
-                        nativeSetPitch(effectivePitch())
+                        sendPitch()
                         nativePlay()
                     },
                     enabled = audioLoaded,
@@ -139,7 +141,11 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchMode = PitchMode.SEMITONE
-                            updatePitch(pitchSemitones)
+
+                            // Semitoneモードでは微調整を無効化
+                            fineCents = 0f
+
+                            sendPitch()
                         }
                     ) {
                         Text("Semitone")
@@ -148,7 +154,7 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchMode = PitchMode.FINE
-                            nativeSetPitch(pitchSemitones)
+                            sendPitch()
                         }
                     ) {
                         Text("Fine")
@@ -157,45 +163,122 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(20.dp))
 
-                Text(
-                    text = when (pitchMode) {
-                        PitchMode.SEMITONE ->
-                            "Pitch: " +
-                                    "${displayedPitch.roundToInt()} " +
-                                    "semitones"
+                if (pitchMode == PitchMode.SEMITONE) {
+                    Text(
+                        text =
+                            "Pitch: $displayedCoarse semitones"
+                    )
+                } else {
+                    Text(
+                        text =
+                            "Semitone: $displayedCoarse"
+                    )
 
-                        PitchMode.FINE ->
-                            "Pitch: %.2f semitones (%d cents)"
-                                .format(
-                                    displayedPitch,
-                                    displayedCents
-                                )
-                    }
-                )
+                    Text(
+                        text =
+                            "Fine: " +
+                                    "%+d cents".format(displayedCents)
+                    )
 
+                    Text(
+                        text =
+                            "Total: %.2f semitones"
+                                .format(displayedTotal)
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // メインの半音スライダー
                 Slider(
-                    value = pitchSemitones,
+                    value = coarseSemitones,
                     onValueChange = { value ->
-                        updatePitch(value)
+                        coarseSemitones =
+                            value.roundToInt().toFloat()
+
+                        sendPitch()
                     },
                     valueRange = -pitchRange..pitchRange,
-                    steps = if (
-                        pitchMode == PitchMode.SEMITONE
-                    ) {
-                        (pitchRange * 2f - 1f)
-                            .roundToInt()
-                            .coerceAtLeast(0)
-                    } else {
-                        0
-                    },
+                    steps = (pitchRange * 2f - 1f)
+                        .roundToInt()
+                        .coerceAtLeast(0),
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                Text("Semitone")
+
+                // Fineモードだけ微調整スライダーを表示
+                if (pitchMode == PitchMode.FINE) {
+                    Spacer(Modifier.height(12.dp))
+
+                    Slider(
+                        value = fineCents,
+                        onValueChange = { value ->
+                            fineCents =
+                                value.roundToInt().toFloat()
+
+                            sendPitch()
+                        },
+                        valueRange = -100f..100f,
+
+                        // -100～+100を1 cent刻みにする
+                        steps = 199,
+
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text(
+                        text =
+                            "Fine: " +
+                                    "%+d cents".format(displayedCents)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            Arrangement.SpaceEvenly
+                    ) {
+                        Button(
+                            onClick = {
+                                fineCents =
+                                    (fineCents - 1f)
+                                        .coerceAtLeast(-100f)
+
+                                sendPitch()
+                            }
+                        ) {
+                            Text("-1 cent")
+                        }
+
+                        Button(
+                            onClick = {
+                                fineCents = 0f
+                                sendPitch()
+                            }
+                        ) {
+                            Text("0 cent")
+                        }
+
+                        Button(
+                            onClick = {
+                                fineCents =
+                                    (fineCents + 1f)
+                                        .coerceAtMost(100f)
+
+                                sendPitch()
+                            }
+                        ) {
+                            Text("+1 cent")
+                        }
+                    }
+                }
 
                 Spacer(Modifier.height(16.dp))
 
                 Text(
-                    "Pitch range: " +
-                            "±${pitchRange.roundToInt()} semitones"
+                    text =
+                        "Pitch range: " +
+                                "±${pitchRange.roundToInt()} semitones"
                 )
 
                 Row(
@@ -206,12 +289,13 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchRange = 12f
-                            updatePitch(
-                                pitchSemitones.coerceIn(
+                            coarseSemitones =
+                                coarseSemitones.coerceIn(
                                     -12f,
                                     12f
                                 )
-                            )
+
+                            sendPitch()
                         }
                     ) {
                         Text("±12")
@@ -220,12 +304,13 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchRange = 24f
-                            updatePitch(
-                                pitchSemitones.coerceIn(
+                            coarseSemitones =
+                                coarseSemitones.coerceIn(
                                     -24f,
                                     24f
                                 )
-                            )
+
+                            sendPitch()
                         }
                     ) {
                         Text("±24")
@@ -234,12 +319,13 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchRange = 36f
-                            updatePitch(
-                                pitchSemitones.coerceIn(
+                            coarseSemitones =
+                                coarseSemitones.coerceIn(
                                     -36f,
                                     36f
                                 )
-                            )
+
+                            sendPitch()
                         }
                     ) {
                         Text("±36")
@@ -250,7 +336,10 @@ class MainActivity : ComponentActivity() {
 
                 Button(
                     onClick = {
-                        updatePitch(0f)
+                        coarseSemitones = 0f
+                        fineCents = 0f
+
+                        sendPitch()
                     }
                 ) {
                     Text("Reset pitch")
