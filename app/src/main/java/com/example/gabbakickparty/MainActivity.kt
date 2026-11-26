@@ -1,7 +1,5 @@
 package com.example.gabbakickparty
 
-import android.media.AudioAttributes
-import android.media.SoundPool
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,17 +14,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class PitchMode {
@@ -36,7 +31,9 @@ enum class PitchMode {
 
 class MainActivity : ComponentActivity() {
 
-    external fun nativeTest(): String
+    external fun nativeLoadWav(wavBytes: ByteArray): Boolean
+    external fun nativePlay()
+    external fun nativeSetPitch(semitones: Float)
 
     companion object {
         init {
@@ -47,7 +44,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val nativeMessage = nativeTest()
+        val wavBytes = resources
+            .openRawResource(R.raw.konnyakick)
+            .use { input ->
+                input.readBytes()
+            }
+
+        val audioLoaded = nativeLoadWav(wavBytes)
 
         setContent {
             var pitchMode by remember {
@@ -62,141 +65,61 @@ class MainActivity : ComponentActivity() {
                 mutableFloatStateOf(12f)
             }
 
-            var currentStreamId by remember {
-                mutableIntStateOf(0)
-            }
-
-            var loadedSoundCount by remember {
-                mutableIntStateOf(0)
-            }
-
-            val soundPool = remember {
-                val attributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(
-                        AudioAttributes.CONTENT_TYPE_SONIFICATION
-                    )
-                    .build()
-
-                SoundPool.Builder()
-                    .setMaxStreams(1)
-                    .setAudioAttributes(attributes)
-                    .build()
-            }
-
-            val soundMinus24 = remember(soundPool) {
-                soundPool.load(
-                    this@MainActivity,
-                    R.raw.konnyakick,
-                    1
-                )
-            }
-
-            val soundOriginal = remember(soundPool) {
-                soundPool.load(
-                    this@MainActivity,
-                    R.raw.konnyakick,
-                    1
-                )
-            }
-
-            val soundPlus24 = remember(soundPool) {
-                soundPool.load(
-                    this@MainActivity,
-                    R.raw.konnyakick,
-                    1
-                )
-            }
-
-            val soundLoaded = loadedSoundCount >= 3
-
-            DisposableEffect(soundPool) {
-                soundPool.setOnLoadCompleteListener { _, _, status ->
-                    if (status == 0) {
-                        loadedSoundCount++
-                    }
-                }
-
-                onDispose {
-                    soundPool.release()
-                }
-            }
-
-            fun normalizedPitch(): Float {
+            fun effectivePitch(): Float {
                 return when (pitchMode) {
                     PitchMode.SEMITONE ->
-                        pitchSemitones.roundToInt().toFloat()
+                        pitchSemitones
+                            .roundToInt()
+                            .toFloat()
 
                     PitchMode.FINE ->
                         pitchSemitones
                 }
             }
 
-            fun playKick() {
-                if (!soundLoaded) return
+            fun updatePitch(newPitch: Float) {
+                pitchSemitones = when (pitchMode) {
+                    PitchMode.SEMITONE ->
+                        newPitch
+                            .roundToInt()
+                            .toFloat()
 
-                if (currentStreamId != 0) {
-                    soundPool.stop(currentStreamId)
+                    PitchMode.FINE ->
+                        newPitch
                 }
 
-                val targetPitch = normalizedPitch()
-
-                val soundId: Int
-                val basePitch: Float
-
-                when {
-                    targetPitch < -12f -> {
-                        soundId = soundMinus24
-                        basePitch = -24f
-                    }
-
-                    targetPitch > 12f -> {
-                        soundId = soundPlus24
-                        basePitch = 24f
-                    }
-
-                    else -> {
-                        soundId = soundOriginal
-                        basePitch = 0f
-                    }
-                }
-
-                val relativePitch = targetPitch - basePitch
-
-                val playbackRate =
-                    2.0.pow(relativePitch / 12.0)
-                        .toFloat()
-                        .coerceIn(0.5f, 2.0f)
-
-                currentStreamId = soundPool.play(
-                    soundId,
-                    1.0f,
-                    1.0f,
-                    1,
-                    0,
-                    playbackRate
-                )
+                nativeSetPitch(effectivePitch())
             }
 
-            val displayedPitch = normalizedPitch()
-            val displayedCents = (displayedPitch * 100f).roundToInt()
+            val displayedPitch = effectivePitch()
+            val displayedCents =
+                (displayedPitch * 100f).roundToInt()
 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
+                horizontalAlignment =
+                    Alignment.CenterHorizontally,
+                verticalArrangement =
+                    Arrangement.Center
             ) {
-                Text(text = nativeMessage)
+                Text(
+                    text = if (audioLoaded) {
+                        "Oboe audio ready"
+                    } else {
+                        "WAV load failed"
+                    }
+                )
 
                 Spacer(Modifier.height(16.dp))
 
                 Button(
                     onClick = {
-                        playKick()
+                        nativeSetPitch(effectivePitch())
+                        nativePlay()
                     },
-                    enabled = soundLoaded,
+                    enabled = audioLoaded,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(220.dp)
@@ -210,13 +133,13 @@ class MainActivity : ComponentActivity() {
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                    horizontalArrangement =
+                        Arrangement.SpaceEvenly
                 ) {
                     Button(
                         onClick = {
                             pitchMode = PitchMode.SEMITONE
-                            pitchSemitones =
-                                pitchSemitones.roundToInt().toFloat()
+                            updatePitch(pitchSemitones)
                         }
                     ) {
                         Text("Semitone")
@@ -225,6 +148,7 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchMode = PitchMode.FINE
+                            nativeSetPitch(pitchSemitones)
                         }
                     ) {
                         Text("Fine")
@@ -236,29 +160,28 @@ class MainActivity : ComponentActivity() {
                 Text(
                     text = when (pitchMode) {
                         PitchMode.SEMITONE ->
-                            "Pitch: ${displayedPitch.roundToInt()} semitones"
+                            "Pitch: " +
+                                    "${displayedPitch.roundToInt()} " +
+                                    "semitones"
 
                         PitchMode.FINE ->
-                            "Pitch: %.2f semitones (%d cents)".format(
-                                displayedPitch,
-                                displayedCents
-                            )
+                            "Pitch: %.2f semitones (%d cents)"
+                                .format(
+                                    displayedPitch,
+                                    displayedCents
+                                )
                     }
                 )
 
                 Slider(
                     value = pitchSemitones,
-                    onValueChange = { newValue ->
-                        pitchSemitones = when (pitchMode) {
-                            PitchMode.SEMITONE ->
-                                newValue.roundToInt().toFloat()
-
-                            PitchMode.FINE ->
-                                newValue
-                        }
+                    onValueChange = { value ->
+                        updatePitch(value)
                     },
                     valueRange = -pitchRange..pitchRange,
-                    steps = if (pitchMode == PitchMode.SEMITONE) {
+                    steps = if (
+                        pitchMode == PitchMode.SEMITONE
+                    ) {
                         (pitchRange * 2f - 1f)
                             .roundToInt()
                             .coerceAtLeast(0)
@@ -270,17 +193,25 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(16.dp))
 
-                Text("Pitch range: ±${pitchRange.roundToInt()} semitones")
+                Text(
+                    "Pitch range: " +
+                            "±${pitchRange.roundToInt()} semitones"
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                    horizontalArrangement =
+                        Arrangement.SpaceEvenly
                 ) {
                     Button(
                         onClick = {
                             pitchRange = 12f
-                            pitchSemitones =
-                                pitchSemitones.coerceIn(-12f, 12f)
+                            updatePitch(
+                                pitchSemitones.coerceIn(
+                                    -12f,
+                                    12f
+                                )
+                            )
                         }
                     ) {
                         Text("±12")
@@ -289,8 +220,12 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchRange = 24f
-                            pitchSemitones =
-                                pitchSemitones.coerceIn(-24f, 24f)
+                            updatePitch(
+                                pitchSemitones.coerceIn(
+                                    -24f,
+                                    24f
+                                )
+                            )
                         }
                     ) {
                         Text("±24")
@@ -299,8 +234,12 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             pitchRange = 36f
-                            pitchSemitones =
-                                pitchSemitones.coerceIn(-36f, 36f)
+                            updatePitch(
+                                pitchSemitones.coerceIn(
+                                    -36f,
+                                    36f
+                                )
+                            )
                         }
                     ) {
                         Text("±36")
@@ -311,7 +250,7 @@ class MainActivity : ComponentActivity() {
 
                 Button(
                     onClick = {
-                        pitchSemitones = 0f
+                        updatePitch(0f)
                     }
                 ) {
                     Text("Reset pitch")
