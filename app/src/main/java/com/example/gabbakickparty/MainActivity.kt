@@ -38,6 +38,7 @@ import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import java.util.Locale
 
 enum class PitchMode {
     SEMITONE,
@@ -445,13 +446,12 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     Text(
-                        text =
-                            "Pitch: %.2f semitones " +
-                                    "(%+d cents)"
-                                        .format(
-                                            displayedTotal,
-                                            displayedCents
-                                        )
+                        text = String.format(
+                            Locale.US,
+                            "Pitch: %.2f semitones (%+d cents)",
+                            displayedTotal,
+                            displayedCents
+                        )
                     )
                 }
 
