@@ -1,19 +1,31 @@
 package com.example.gabbakickparty
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -21,23 +33,47 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
-import android.net.Uri
-import android.provider.OpenableColumns
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.MutableState
 
 enum class PitchMode {
     SEMITONE,
     FINE
 }
 
+/**
+ * アプリ内の小型ボタンを四角いデザインに統一する。
+ */
+@Composable
+private fun SquareButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit
+) {
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        shape = RectangleShape,
+        content = content
+    )
+}
+
 class MainActivity : ComponentActivity() {
 
-    external fun nativeLoadWav(wavBytes: ByteArray): Boolean
+    external fun nativeLoadWav(
+        wavBytes: ByteArray
+    ): Boolean
+
     external fun nativePlay()
-    external fun nativeSetPitch(semitones: Float)
+
+    external fun nativeSetPitch(
+        semitones: Float
+    )
 
     private val audioLoadedState: MutableState<Boolean> =
         mutableStateOf(false)
@@ -48,136 +84,120 @@ class MainActivity : ComponentActivity() {
     private val audioStatusState: MutableState<String> =
         mutableStateOf("Loading...")
 
-    companion object {
-        init {
-            System.loadLibrary("native-lib")
-        }
-    }
-
-    private fun loadWavFromUri(uri: Uri) {
-        try {
-            val wavBytes = contentResolver
-                .openInputStream(uri)
-                ?.use { input ->
-                    input.readBytes()
-                }
-
-            if (wavBytes == null) {
-                audioStatusState.value =
-                    "ファイルを開けませんでした"
-
-                return
-            }
-
-            val loaded = nativeLoadWav(wavBytes)
-
-            if (loaded) {
-                audioLoadedState.value = true
-                selectedFileNameState.value =
-                    getDisplayName(uri) ?: "Selected WAV"
-
-                audioStatusState.value = "Oboe audio ready"
-            } else {
-                audioStatusState.value =
-                    "非対応のWAVです（PCM 16-bitのみ）"
-            }
-        } catch (exception: Exception) {
-            audioStatusState.value =
-                "読み込み失敗: " +
-                        (exception.message ?: "Unknown error")
-        }
-    }
-
-    private fun getDisplayName(uri: Uri): String? {
-        return contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME),
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            val nameColumn =
-                cursor.getColumnIndex(
-                    OpenableColumns.DISPLAY_NAME
-                )
-
-            if (
-                nameColumn >= 0 &&
-                cursor.moveToFirst()
-            ) {
-                cursor.getString(nameColumn)
-            } else {
-                null
-            }
-        }
-    }
-
+    /*
+     * OpenDocumentの結果受取処理。
+     */
     private val wavPicker =
         registerForActivityResult(
             ActivityResultContracts.OpenDocument()
-        ) { uri ->
+        ) { uri: Uri? ->
             if (uri != null) {
                 loadWavFromUri(uri)
             }
         }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
+    companion object {
+        private const val PREFS_NAME =
+            "audio_settings"
+
+        private const val KEY_AUDIO_URI =
+            "selected_audio_uri"
+
+        private const val KEY_AUDIO_NAME =
+            "selected_audio_name"
+
+        init {
+            System.loadLibrary("native-lib")
+        }
+    }
+
+    override fun onCreate(
+        savedInstanceState: Bundle?
+    ) {
         super.onCreate(savedInstanceState)
 
-        val wavBytes = resources
-            .openRawResource(R.raw.konnyakick)
-            .use { input ->
-                input.readBytes()
-            }
-
-        audioLoadedState.value =
-            nativeLoadWav(wavBytes)
-
-        audioStatusState.value =
-            if (audioLoadedState.value) {
-                "Oboe audio ready"
-            } else {
-                "内蔵WAVの読み込みに失敗しました"
-            }
+        /*
+         * 保存済み音源の復元を試す。
+         * 復元できなければ内蔵音源を使う。
+         */
+        if (!restoreSelectedAudio()) {
+            clearSelectedAudio()
+            loadBuiltInAudio()
+        }
 
         setContent {
-            val audioLoaded = audioLoadedState.value
-            val selectedFileName = selectedFileNameState.value
-            val audioStatus = audioStatusState.value
+            val audioLoaded =
+                audioLoadedState.value
+
+            val selectedFileName =
+                selectedFileNameState.value
+
+            val audioStatus =
+                audioStatusState.value
 
             var pitchMode by remember {
-                mutableStateOf(PitchMode.SEMITONE)
+                mutableStateOf(
+                    PitchMode.SEMITONE
+                )
             }
 
-            // 整数半音
+            /*
+             * 整数単位の半音。
+             */
             var coarseSemitones by remember {
                 mutableFloatStateOf(0f)
             }
 
-            // 微調整: -100～+100 cent
+            /*
+             * Fineモードの微調整。
+             * -100～+100 cent。
+             */
             var fineCents by remember {
                 mutableFloatStateOf(0f)
             }
 
+            /*
+             * 半音スライダーの表示範囲。
+             */
             var pitchRange by remember {
                 mutableFloatStateOf(12f)
             }
 
             fun totalPitch(): Float {
                 val coarse =
-                    coarseSemitones.roundToInt().toFloat()
+                    coarseSemitones
+                        .roundToInt()
+                        .toFloat()
 
                 return when (pitchMode) {
-                    PitchMode.SEMITONE ->
+                    PitchMode.SEMITONE -> {
                         coarse
+                    }
 
-                    PitchMode.FINE ->
+                    PitchMode.FINE -> {
                         coarse + fineCents / 100f
+                    }
                 }
             }
 
             fun sendPitch() {
-                nativeSetPitch(totalPitch())
+                nativeSetPitch(
+                    totalPitch()
+                )
+            }
+
+            fun setPitchRange(
+                newRange: Float
+            ) {
+                pitchRange = newRange
+
+                coarseSemitones =
+                    coarseSemitones.coerceIn(
+                        -newRange,
+                        newRange
+                    )
+
+                sendPitch()
             }
 
             val displayedCoarse =
@@ -192,175 +212,324 @@ class MainActivity : ComponentActivity() {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(24.dp),
+                    .safeDrawingPadding()
+                    .padding(
+                        horizontal = 20.dp,
+                        vertical = 12.dp
+                    ),
                 horizontalAlignment =
-                    Alignment.CenterHorizontally,
-                verticalArrangement =
-                    Arrangement.Center
+                    Alignment.CenterHorizontally
             ) {
-                Text(text = audioStatus)
-
-                Spacer(Modifier.height(4.dp))
-
+                /*
+                 * 上部: 音源情報
+                 */
                 Text(
-                    text = "Sound: $selectedFileName"
+                    text = selectedFileName,
+                    maxLines = 1
                 )
 
-                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = audioStatus
+                )
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(
+                    modifier =
+                        Modifier.height(8.dp)
+                )
 
-                Button(
-                    onClick = {
-                        wavPicker.launch(
-                            arrayOf(
-                                "audio/wav",
-                                "audio/x-wav",
-                                "audio/*"
-                            )
+                /*
+                 * 音源選択
+                 */
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth(),
+                    horizontalArrangement =
+                        Arrangement.spacedBy(
+                            12.dp,
+                            Alignment.CenterHorizontally
                         )
-                    }
                 ) {
-                    Text("Select WAV")
+                    SquareButton(
+                        onClick = {
+                            wavPicker.launch(
+                                arrayOf(
+                                    "audio/wav",
+                                    "audio/x-wav",
+                                    "audio/*"
+                                )
+                            )
+                        }
+                    ) {
+                        Text("Select WAV")
+                    }
+
+                    SquareButton(
+                        onClick = {
+                            clearSelectedAudio()
+                            loadBuiltInAudio()
+                        }
+                    ) {
+                        Text("Use default")
+                    }
                 }
 
-                Spacer(Modifier.height(16.dp))
+                Spacer(
+                    modifier =
+                        Modifier.height(12.dp)
+                )
 
-                Button(
-                    onClick = {
-                        sendPitch()
-                        nativePlay()
-                    },
-                    enabled = audioLoaded,
+                /*
+                 * 中央: マルチタッチ対応再生パッド
+                 *
+                 * 1本目の指を置いたまま、
+                 * 2本目以降の指で再度鳴らせる。
+                 */
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .weight(1f)
+                        .padding(vertical = 8.dp),
+                    contentAlignment =
+                        Alignment.Center
                 ) {
-                    Text("GABBA KICK!!!")
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(
+                                audioLoaded,
+                                pitchMode,
+                                coarseSemitones,
+                                fineCents
+                            ) {
+                                if (!audioLoaded) {
+                                    return@pointerInput
+                                }
+
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event =
+                                            awaitPointerEvent()
+
+                                        event.changes.forEach {
+                                                change ->
+
+                                            if (
+                                                change
+                                                    .changedToDown()
+                                            ) {
+                                                nativeSetPitch(
+                                                    totalPitch()
+                                                )
+
+                                                nativePlay()
+
+                                                change.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        shape = RectangleShape,
+                        color =
+                            if (audioLoaded) {
+                                MaterialTheme
+                                    .colorScheme
+                                    .primary
+                            } else {
+                                MaterialTheme
+                                    .colorScheme
+                                    .surfaceVariant
+                            },
+                        contentColor =
+                            if (audioLoaded) {
+                                MaterialTheme
+                                    .colorScheme
+                                    .onPrimary
+                            } else {
+                                MaterialTheme
+                                    .colorScheme
+                                    .onSurfaceVariant
+                            }
+                    ) {
+                        Box(
+                            modifier =
+                                Modifier.fillMaxSize(),
+                            contentAlignment =
+                                Alignment.Center
+                        ) {
+                            Text(
+                                text =
+                                    if (audioLoaded) {
+                                        "GABBA KICK!!!"
+                                    } else {
+                                        "AUDIO NOT READY"
+                                    }
+                            )
+                        }
+                    }
                 }
 
-                Spacer(Modifier.height(24.dp))
+                Spacer(
+                    modifier =
+                        Modifier.height(8.dp)
+                )
 
-                Text("Pitch mode")
+                HorizontalDivider()
 
+                Spacer(
+                    modifier =
+                        Modifier.height(10.dp)
+                )
+
+                /*
+                 * ピッチモード
+                 */
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier =
+                        Modifier.fillMaxWidth(),
                     horizontalArrangement =
-                        Arrangement.SpaceEvenly
+                        Arrangement.SpaceBetween,
+                    verticalAlignment =
+                        Alignment.CenterVertically
                 ) {
-                    Button(
-                        onClick = {
-                            pitchMode = PitchMode.SEMITONE
+                    Text("Pitch mode")
 
-                            // Semitoneモードでは微調整を無効化
-                            fineCents = 0f
-
-                            sendPitch()
-                        }
+                    Row(
+                        horizontalArrangement =
+                            Arrangement.spacedBy(
+                                8.dp
+                            )
                     ) {
-                        Text("Semitone")
-                    }
+                        SquareButton(
+                            onClick = {
+                                pitchMode =
+                                    PitchMode.SEMITONE
 
-                    Button(
-                        onClick = {
-                            pitchMode = PitchMode.FINE
-                            sendPitch()
+                                fineCents = 0f
+                                sendPitch()
+                            }
+                        ) {
+                            Text("Semitone")
                         }
-                    ) {
-                        Text("Fine")
+
+                        SquareButton(
+                            onClick = {
+                                pitchMode =
+                                    PitchMode.FINE
+
+                                sendPitch()
+                            }
+                        ) {
+                            Text("Fine")
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(20.dp))
+                Spacer(
+                    modifier =
+                        Modifier.height(8.dp)
+                )
 
-                if (pitchMode == PitchMode.SEMITONE) {
+                /*
+                 * 現在の音程表示
+                 */
+                if (
+                    pitchMode ==
+                    PitchMode.SEMITONE
+                ) {
                     Text(
                         text =
-                            "Pitch: $displayedCoarse semitones"
+                            "Pitch: " +
+                                    "$displayedCoarse " +
+                                    "semitones"
                     )
                 } else {
                     Text(
                         text =
-                            "Semitone: $displayedCoarse"
-                    )
-
-                    Text(
-                        text =
-                            "Fine: " +
-                                    "%+d cents".format(displayedCents)
-                    )
-
-                    Text(
-                        text =
-                            "Total: %.2f semitones"
-                                .format(displayedTotal)
+                            "Pitch: %.2f semitones " +
+                                    "(%+d cents)"
+                                        .format(
+                                            displayedTotal,
+                                            displayedCents
+                                        )
                     )
                 }
 
-                Spacer(Modifier.height(8.dp))
-
-                // メインの半音スライダー
+                /*
+                 * 半音スライダー
+                 */
                 Slider(
                     value = coarseSemitones,
                     onValueChange = { value ->
                         coarseSemitones =
-                            value.roundToInt().toFloat()
+                            value
+                                .roundToInt()
+                                .toFloat()
 
                         sendPitch()
                     },
-                    valueRange = -pitchRange..pitchRange,
-                    steps = (pitchRange * 2f - 1f)
-                        .roundToInt()
-                        .coerceAtLeast(0),
-                    modifier = Modifier.fillMaxWidth()
+                    valueRange =
+                        -pitchRange..pitchRange,
+                    steps =
+                        (pitchRange * 2f - 1f)
+                            .roundToInt()
+                            .coerceAtLeast(0),
+                    modifier =
+                        Modifier.fillMaxWidth()
                 )
 
-                Text("Semitone")
-
-                // Fineモードだけ微調整スライダーを表示
-                if (pitchMode == PitchMode.FINE) {
-                    Spacer(Modifier.height(12.dp))
+                /*
+                 * Fineモードの追加UI
+                 */
+                if (
+                    pitchMode ==
+                    PitchMode.FINE
+                ) {
+                    Text(
+                        text =
+                            "Fine: " +
+                                    "%+d cents".format(
+                                        displayedCents
+                                    )
+                    )
 
                     Slider(
                         value = fineCents,
                         onValueChange = { value ->
                             fineCents =
-                                value.roundToInt().toFloat()
+                                value
+                                    .roundToInt()
+                                    .toFloat()
 
                             sendPitch()
                         },
                         valueRange = -100f..100f,
-
-                        // -100～+100を1 cent刻みにする
                         steps = 199,
-
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Text(
-                        text =
-                            "Fine: " +
-                                    "%+d cents".format(displayedCents)
+                        modifier =
+                            Modifier.fillMaxWidth()
                     )
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier =
+                            Modifier.fillMaxWidth(),
                         horizontalArrangement =
                             Arrangement.SpaceEvenly
                     ) {
-                        Button(
+                        SquareButton(
                             onClick = {
                                 fineCents =
                                     (fineCents - 1f)
-                                        .coerceAtLeast(-100f)
+                                        .coerceAtLeast(
+                                            -100f
+                                        )
 
                                 sendPitch()
                             }
                         ) {
-                            Text("-1 cent")
+                            Text("-1")
                         }
 
-                        Button(
+                        SquareButton(
                             onClick = {
                                 fineCents = 0f
                                 sendPitch()
@@ -369,92 +538,337 @@ class MainActivity : ComponentActivity() {
                             Text("0 cent")
                         }
 
-                        Button(
+                        SquareButton(
                             onClick = {
                                 fineCents =
                                     (fineCents + 1f)
-                                        .coerceAtMost(100f)
+                                        .coerceAtMost(
+                                            100f
+                                        )
 
                                 sendPitch()
                             }
                         ) {
-                            Text("+1 cent")
+                            Text("+1")
                         }
                     }
+
+                    Spacer(
+                        modifier =
+                            Modifier.height(6.dp)
+                    )
                 }
 
-                Spacer(Modifier.height(16.dp))
-
-                Text(
-                    text =
-                        "Pitch range: " +
-                                "±${pitchRange.roundToInt()} semitones"
-                )
-
+                /*
+                 * 範囲選択とリセット
+                 */
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier =
+                        Modifier.fillMaxWidth(),
                     horizontalArrangement =
-                        Arrangement.SpaceEvenly
+                        Arrangement.spacedBy(
+                            6.dp,
+                            Alignment.CenterHorizontally
+                        ),
+                    verticalAlignment =
+                        Alignment.CenterVertically
                 ) {
-                    Button(
+                    SquareButton(
                         onClick = {
-                            pitchRange = 12f
-                            coarseSemitones =
-                                coarseSemitones.coerceIn(
-                                    -12f,
-                                    12f
-                                )
-
-                            sendPitch()
+                            setPitchRange(12f)
                         }
                     ) {
                         Text("±12")
                     }
 
-                    Button(
+                    SquareButton(
                         onClick = {
-                            pitchRange = 24f
-                            coarseSemitones =
-                                coarseSemitones.coerceIn(
-                                    -24f,
-                                    24f
-                                )
-
-                            sendPitch()
+                            setPitchRange(24f)
                         }
                     ) {
                         Text("±24")
                     }
 
-                    Button(
+                    SquareButton(
                         onClick = {
-                            pitchRange = 36f
-                            coarseSemitones =
-                                coarseSemitones.coerceIn(
-                                    -36f,
-                                    36f
-                                )
-
-                            sendPitch()
+                            setPitchRange(36f)
                         }
                     ) {
                         Text("±36")
                     }
-                }
 
-                Spacer(Modifier.height(16.dp))
-
-                Button(
-                    onClick = {
-                        coarseSemitones = 0f
-                        fineCents = 0f
-
-                        sendPitch()
+                    SquareButton(
+                        onClick = {
+                            coarseSemitones = 0f
+                            fineCents = 0f
+                            sendPitch()
+                        }
+                    ) {
+                        Text("Reset")
                     }
-                ) {
-                    Text("Reset pitch")
                 }
+
+                Spacer(
+                    modifier =
+                        Modifier.height(4.dp)
+                )
+
+                Text(
+                    text =
+                        "Range: ±" +
+                                "${pitchRange.roundToInt()} " +
+                                "semitones"
+                )
             }
         }
+    }
+
+    /**
+     * アプリ内蔵のkonnyakick.wavを読み込む。
+     */
+    private fun loadBuiltInAudio() {
+        try {
+            val wavBytes =
+                resources
+                    .openRawResource(
+                        R.raw.konnyakick
+                    )
+                    .use { input ->
+                        input.readBytes()
+                    }
+
+            val loaded =
+                nativeLoadWav(wavBytes)
+
+            audioLoadedState.value =
+                loaded
+
+            selectedFileNameState.value =
+                "konnyakick.wav"
+
+            audioStatusState.value =
+                if (loaded) {
+                    "Oboe audio ready"
+                } else {
+                    "内蔵WAVは非対応形式です"
+                }
+        } catch (exception: Exception) {
+            audioLoadedState.value = false
+
+            selectedFileNameState.value =
+                "konnyakick.wav"
+
+            audioStatusState.value =
+                "内蔵WAV読込失敗: " +
+                        (
+                                exception.message
+                                    ?: "Unknown error"
+                                )
+        }
+    }
+
+    /**
+     * ファイル選択画面で選ばれたWAVを読み込む。
+     */
+    private fun loadWavFromUri(
+        uri: Uri
+    ) {
+        try {
+            /*
+             * 再起動後も読み取れるように
+             * Uriの権限を保持する。
+             */
+            try {
+                contentResolver
+                    .takePersistableUriPermission(
+                        uri,
+                        Intent
+                            .FLAG_GRANT_READ_URI_PERMISSION
+                    )
+            } catch (_: SecurityException) {
+                /*
+                 * 永続権限非対応でも、
+                 * 現在の読込処理は続行する。
+                 */
+            }
+
+            val wavBytes =
+                contentResolver
+                    .openInputStream(uri)
+                    ?.use { input ->
+                        input.readBytes()
+                    }
+
+            if (wavBytes == null) {
+                audioStatusState.value =
+                    "ファイルを開けませんでした"
+
+                return
+            }
+
+            val loaded =
+                nativeLoadWav(wavBytes)
+
+            if (!loaded) {
+                audioStatusState.value =
+                    "非対応のWAVです " +
+                            "（PCM 16-bitのみ）"
+
+                return
+            }
+
+            val fileName =
+                getDisplayName(uri)
+                    ?: "Selected WAV"
+
+            audioLoadedState.value = true
+
+            selectedFileNameState.value =
+                fileName
+
+            audioStatusState.value =
+                "Oboe audio ready"
+
+            saveSelectedAudio(
+                uri = uri,
+                fileName = fileName
+            )
+        } catch (exception: Exception) {
+            audioStatusState.value =
+                "読み込み失敗: " +
+                        (
+                                exception.message
+                                    ?: "Unknown error"
+                                )
+        }
+    }
+
+    /**
+     * 前回選択した音源を復元する。
+     */
+    private fun restoreSelectedAudio(): Boolean {
+        val preferences =
+            getSharedPreferences(
+                PREFS_NAME,
+                MODE_PRIVATE
+            )
+
+        val uriText =
+            preferences.getString(
+                KEY_AUDIO_URI,
+                null
+            ) ?: return false
+
+        val savedName =
+            preferences.getString(
+                KEY_AUDIO_NAME,
+                null
+            )
+
+        return try {
+            val uri =
+                Uri.parse(uriText)
+
+            val wavBytes =
+                contentResolver
+                    .openInputStream(uri)
+                    ?.use { input ->
+                        input.readBytes()
+                    }
+                    ?: return false
+
+            val loaded =
+                nativeLoadWav(wavBytes)
+
+            if (!loaded) {
+                return false
+            }
+
+            audioLoadedState.value = true
+
+            selectedFileNameState.value =
+                savedName
+                    ?: getDisplayName(uri)
+                            ?: "Selected WAV"
+
+            audioStatusState.value =
+                "Oboe audio ready"
+
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 選択した音源情報を保存する。
+     */
+    private fun saveSelectedAudio(
+        uri: Uri,
+        fileName: String
+    ) {
+        getSharedPreferences(
+            PREFS_NAME,
+            MODE_PRIVATE
+        )
+            .edit()
+            .putString(
+                KEY_AUDIO_URI,
+                uri.toString()
+            )
+            .putString(
+                KEY_AUDIO_NAME,
+                fileName
+            )
+            .apply()
+    }
+
+    /**
+     * 保存済み音源情報を削除する。
+     */
+    private fun clearSelectedAudio() {
+        getSharedPreferences(
+            PREFS_NAME,
+            MODE_PRIVATE
+        )
+            .edit()
+            .remove(KEY_AUDIO_URI)
+            .remove(KEY_AUDIO_NAME)
+            .apply()
+    }
+
+    /**
+     * content Uriからファイル名を取得する。
+     */
+    private fun getDisplayName(
+        uri: Uri
+    ): String? {
+        return contentResolver
+            .query(
+                uri,
+                arrayOf(
+                    OpenableColumns.DISPLAY_NAME
+                ),
+                null,
+                null,
+                null
+            )
+            ?.use { cursor ->
+                val nameColumn =
+                    cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME
+                    )
+
+                if (
+                    nameColumn >= 0 &&
+                    cursor.moveToFirst()
+                ) {
+                    cursor.getString(
+                        nameColumn
+                    )
+                } else {
+                    null
+                }
+            }
     }
 }
