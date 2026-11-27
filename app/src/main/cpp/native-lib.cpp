@@ -11,10 +11,7 @@
 #include <vector>
 
 /*
- * 一度読み込んだ音源を表す不変データ。
- *
- * 作成後は内容を書き換えないため、
- * Oboeの音声スレッドから安全に参照できる。
+ * デコード完了後は書き換えない音源バッファ。
  */
 struct AudioBuffer {
     std::vector<float> samples;
@@ -30,8 +27,8 @@ class KickEngine final
 
 public:
     /*
-     * WAVを別のAudioBufferへ展開してから、
-     * 完成したバッファを一括で交換する。
+     * WAVを新しいバッファへデコードし、
+     * 完成後に現在の音源と交換する。
      */
     bool loadWav(
             const uint8_t *data,
@@ -42,10 +39,8 @@ public:
         }
 
         /*
-         * UIスレッドからloadWav()とplay()が
-         * 同時に呼ばれた場合に備える。
-         *
-         * 音声コールバックではこのmutexを使わない。
+         * WAV読込やストリーム生成は
+         * リアルタイム音声スレッドでは行わない。
          */
         std::lock_guard<std::mutex> lock(
                 controlMutex
@@ -58,24 +53,19 @@ public:
             return false;
         }
 
-        /*
-         * 音声ストリームは初回だけ開く。
-         *
-         * 音源を変更するたびにストリームを
-         * 閉じ直さないことで、切替時の不安定さを防ぐ。
-         */
         if (!ensureStreamOpen()) {
             return false;
         }
 
         /*
-         * 再生を止めてから新しいバッファへ交換。
-         *
-         * audioBufferはshared_ptrなので、
-         * コールバックが古いバッファを参照中でも、
-         * そのコールバックが終わるまで古いデータは残る。
+         * 音源変更時は現在の再生を停止する。
          */
         playing.store(
+                false,
+                std::memory_order_release
+        );
+
+        retriggerRequested.store(
                 false,
                 std::memory_order_release
         );
@@ -85,6 +75,10 @@ public:
                 std::memory_order_release
         );
 
+        /*
+         * コールバックが古いバッファを使用中でも、
+         * shared_ptrによって処理終了まで保持される。
+         */
         std::atomic_store_explicit(
                 &audioBuffer,
                 std::shared_ptr<const AudioBuffer>(
@@ -97,15 +91,12 @@ public:
     }
 
     /*
-     * 現在の音源を先頭から鳴らす。
+     * 再生要求。
      *
-     * 前の音は重ねず、中断して再スタートする。
+     * UIスレッドから再生位置を直接変更せず、
+     * 音声コールバックへ要求だけを送る。
      */
     void play() {
-        std::lock_guard<std::mutex> lock(
-                controlMutex
-        );
-
         const auto buffer =
                 std::atomic_load_explicit(
                         &audioBuffer,
@@ -116,40 +107,21 @@ public:
             return;
         }
 
-        /*
-         * 一度falseにすることで、
-         * 再生中でも明示的に再トリガーする。
-         */
-        playing.store(
-                false,
-                std::memory_order_release
-        );
-
-        playbackPosition.store(
-                0.0,
-                std::memory_order_release
-        );
-
-        playing.store(
+        retriggerRequested.store(
                 true,
                 std::memory_order_release
         );
     }
 
     /*
-     * 半音単位のピッチを設定する。
-     *
-     * UIは現在±36だが、
-     * ネイティブ側では異常値対策として±60に制限する。
+     * ピッチを半音単位で設定する。
      */
     void setPitch(float semitones) {
         const float safeValue =
-                std::max(
+                std::clamp(
+                        semitones,
                         -60.0f,
-                        std::min(
-                                semitones,
-                                60.0f
-                        )
+                        60.0f
                 );
 
         pitchSemitones.store(
@@ -159,14 +131,7 @@ public:
     }
 
     /*
-     * Oboeから呼ばれるリアルタイム音声コールバック。
-     *
-     * ここでは次の操作を避ける。
-     *
-     * - mutexの取得
-     * - ファイル読み込み
-     * - vectorの書き換え
-     * - ストリームの開閉
+     * Oboeのリアルタイム音声コールバック。
      */
     oboe::DataCallbackResult onAudioReady(
             oboe::AudioStream *audioStream,
@@ -179,7 +144,7 @@ public:
         constexpr int32_t outputChannels = 2;
 
         /*
-         * 最初に出力全体を無音で初期化する。
+         * 出力を無音で初期化する。
          */
         std::fill(
                 output,
@@ -188,17 +153,8 @@ public:
                 0.0f
         );
 
-        if (!playing.load(
-                std::memory_order_acquire
-        )) {
-            return oboe::DataCallbackResult::Continue;
-        }
-
         /*
-         * このコールバック中に使う音源を確保する。
-         *
-         * 別スレッドから音源が変更されても、
-         * このshared_ptrが古い音源を安全に保持する。
+         * このコールバック中に使用する音源を保持する。
          */
         const auto buffer =
                 std::atomic_load_explicit(
@@ -217,6 +173,67 @@ public:
                     std::memory_order_release
             );
 
+            return oboe::DataCallbackResult::Continue;
+        }
+
+        /*
+         * 再トリガー要求は、
+         * playingの早期リターンより先に処理する。
+         *
+         * ここが逆だと、停止中の最初のタップで
+         * 再生を開始できなくなる。
+         */
+        if (
+                retriggerRequested.exchange(
+                        false,
+                        std::memory_order_acq_rel
+                )
+                ) {
+            if (
+                    playing.load(
+                            std::memory_order_acquire
+                    )
+                    ) {
+                /*
+                 * 再生中なら短いフェードアウトを開始する。
+                 */
+                if (!restartPending) {
+                    fadeOutFramesRemaining =
+                            DECLICK_FRAME_COUNT;
+
+                    restartPending = true;
+                }
+            } else {
+                /*
+                 * 停止中なら先頭から再生開始する。
+                 */
+                playbackPosition.store(
+                        0.0,
+                        std::memory_order_release
+                );
+
+                fadeOutFramesRemaining = 0;
+
+                fadeInFramesRemaining =
+                        DECLICK_FRAME_COUNT;
+
+                restartPending = false;
+
+                playing.store(
+                        true,
+                        std::memory_order_release
+                );
+            }
+        }
+
+        /*
+         * 再トリガー処理後も停止中なら無音を返す。
+         */
+        if (
+                !playing.load(
+                        std::memory_order_acquire
+                )
+                ) {
             return oboe::DataCallbackResult::Continue;
         }
 
@@ -244,10 +261,12 @@ public:
                 );
 
         /*
-         * 半音数を再生倍率へ変換する。
+         * 半音数から再生倍率を求める。
          *
          * -36半音 = 0.125倍
+         * -12半音 = 0.5倍
          *   0半音 = 1倍
+         * +12半音 = 2倍
          * +36半音 = 8倍
          */
         const double pitchRate =
@@ -257,7 +276,7 @@ public:
                 );
 
         /*
-         * WAVと出力デバイスのサンプルレート差も補正する。
+         * 入力音源と出力端末のサンプルレート差も補正する。
          */
         const double increment =
                 pitchRate *
@@ -273,6 +292,9 @@ public:
                 outputFrame < numFrames;
                 ++outputFrame
                 ) {
+            /*
+             * 音源末尾へ到達。
+             */
             if (
                     position >=
                     static_cast<double>(
@@ -283,6 +305,15 @@ public:
                         false,
                         std::memory_order_release
                 );
+
+                playbackPosition.store(
+                        0.0,
+                        std::memory_order_release
+                );
+
+                fadeOutFramesRemaining = 0;
+                fadeInFramesRemaining = 0;
+                restartPending = false;
 
                 break;
             }
@@ -311,7 +342,7 @@ public:
 
             if (buffer->channelCount == 1) {
                 /*
-                 * モノラルは左右へ同じ値を出す。
+                 * モノラルを左右へ出力する。
                  */
                 leftA =
                         buffer->samples[frameA];
@@ -324,7 +355,7 @@ public:
                 rightB = leftB;
             } else {
                 /*
-                 * ステレオはLRをそのまま使う。
+                 * ステレオをLRのまま使用する。
                  */
                 leftA =
                         buffer->samples[
@@ -348,19 +379,80 @@ public:
             }
 
             /*
-             * 小数位置を線形補間する。
+             * ピッチ変更後の小数位置を線形補間する。
              */
-            output[outputFrame * 2] =
+            const float leftSample =
                     leftA +
                     (leftB - leftA) *
                     fraction;
 
-            output[outputFrame * 2 + 1] =
+            const float rightSample =
                     rightA +
                     (rightB - rightA) *
                     fraction;
 
+            float envelope = 1.0f;
+
+            /*
+             * 再トリガー前のフェードアウト。
+             */
+            if (fadeOutFramesRemaining > 0) {
+                envelope *=
+                        static_cast<float>(
+                                fadeOutFramesRemaining
+                        ) /
+                        static_cast<float>(
+                                DECLICK_FRAME_COUNT
+                        );
+
+                --fadeOutFramesRemaining;
+            }
+
+            /*
+             * 再生開始時・再トリガー後の
+             * フェードイン。
+             */
+            if (fadeInFramesRemaining > 0) {
+                const float fadeInProgress =
+                        1.0f -
+                        (
+                                static_cast<float>(
+                                        fadeInFramesRemaining
+                                ) /
+                                static_cast<float>(
+                                        DECLICK_FRAME_COUNT
+                                )
+                        );
+
+                envelope *= fadeInProgress;
+
+                --fadeInFramesRemaining;
+            }
+
+            output[outputFrame * 2] =
+                    leftSample * envelope;
+
+            output[outputFrame * 2 + 1] =
+                    rightSample * envelope;
+
             position += increment;
+
+            /*
+             * フェードアウト終了後、
+             * 再生位置を先頭へ戻して
+             * フェードインを開始する。
+             */
+            if (
+                    restartPending &&
+                    fadeOutFramesRemaining == 0
+                    ) {
+                position = 0.0;
+
+                restartPending = false;
+
+                fadeInFramesRemaining =
+                        DECLICK_FRAME_COUNT;
+            }
         }
 
         playbackPosition.store(
@@ -373,10 +465,20 @@ public:
 
 private:
     /*
-     * WAVを解析して、新しいAudioBufferを作る。
+     * デクリック用のフェード長。
      *
-     * 現時点では以下のみ対応。
+     * 48 kHzの場合:
+     * 32フレーム  約0.67 ms
+     * 64フレーム  約1.33 ms
+     * 128フレーム 約2.67 ms
+     */
+    static constexpr int32_t DECLICK_FRAME_COUNT =
+            64;
+
+    /*
+     * WAVをAudioBufferへデコードする。
      *
+     * 対応形式:
      * - RIFF/WAVE
      * - Linear PCM
      * - 16-bit
@@ -387,6 +489,8 @@ private:
             size_t size
     ) {
         if (
+                data == nullptr ||
+                size < 44 ||
                 std::memcmp(data, "RIFF", 4) != 0 ||
                 std::memcmp(data + 8, "WAVE", 4) != 0
                 ) {
@@ -415,10 +519,7 @@ private:
 
             position += 8;
 
-            if (
-                    chunkSize >
-                    size - position
-                    ) {
+            if (chunkSize > size - position) {
                 return nullptr;
             }
 
@@ -472,7 +573,7 @@ private:
             position += chunkSize;
 
             /*
-             * RIFFチャンクは偶数境界に揃えられる。
+             * RIFFチャンクは偶数バイト境界。
              */
             if ((chunkSize & 1u) != 0u) {
                 if (position >= size) {
@@ -614,8 +715,8 @@ private:
                 builder.openStream(stream);
 
         /*
-         * Exclusiveが使えない端末では
-         * Sharedへ切り替えて再試行する。
+         * Exclusiveが使えない場合は
+         * Sharedで再試行する。
          */
         if (
                 result != oboe::Result::OK ||
@@ -688,20 +789,29 @@ private:
     }
 
     /*
-     * UI/JNI側の操作だけで使用する。
-     * Oboeの音声コールバックでは使用しない。
+     * WAV読込とストリーム生成だけで使用する。
+     * 音声コールバックではロックしない。
      */
     std::mutex controlMutex;
 
     std::shared_ptr<oboe::AudioStream> stream;
 
     /*
-     * C++17まではatomic<shared_ptr>ではなく、
-     * atomic_load / atomic_storeの自由関数を使用する。
+     * 完成済みの不変音源データ。
      */
     std::shared_ptr<const AudioBuffer> audioBuffer;
 
-    std::atomic<bool> playing{false};
+    /*
+     * UIスレッドから音声スレッドへの
+     * 再トリガー要求。
+     */
+    std::atomic<bool> retriggerRequested{
+            false
+    };
+
+    std::atomic<bool> playing{
+            false
+    };
 
     std::atomic<float> pitchSemitones{
             0.0f
@@ -714,11 +824,18 @@ private:
     std::atomic<int32_t> outputSampleRate{
             0
     };
+
+    /*
+     * 以下の3変数は音声コールバックだけが操作する。
+     */
+    int32_t fadeOutFramesRemaining = 0;
+    int32_t fadeInFramesRemaining = 0;
+
+    bool restartPending = false;
 };
 
 /*
- * Activityの変化に関係なく、
- * アプリプロセス内で音声エンジンを保持する。
+ * アプリプロセス内でエンジンを保持する。
  */
 static KickEngine engine;
 
