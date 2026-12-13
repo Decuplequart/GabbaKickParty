@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <oboe/Oboe.h>
+#include <android/log.h>
 
 #include <algorithm>
 #include <atomic>
@@ -742,6 +743,19 @@ private:
         outputSampleRate.store(
                 stream->getSampleRate(),
                 std::memory_order_release
+        );
+
+        __android_log_print(
+                ANDROID_LOG_INFO,
+                "GabbaKickParty",
+                "Audio API: %d, Sample Rate: %d, Buffer Size: %d, "
+                "Frames Per Burst: %d, Sharing Mode: %d, Performance Mode: %d",
+                static_cast<int>(stream->getAudioApi()),
+                stream->getSampleRate(),
+                stream->getBufferSizeInFrames(),
+                stream->getFramesPerBurst(),
+                static_cast<int>(stream->getSharingMode()),
+                static_cast<int>(stream->getPerformanceMode())
         );
 
         const oboe::Result startResult =
