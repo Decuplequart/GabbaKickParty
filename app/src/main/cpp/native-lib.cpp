@@ -18,7 +18,6 @@ struct AudioBuffer {
 
     int32_t channelCount = 0;
     int32_t sampleRate = 0;
-
     size_t frameCount = 0;
 };
 
@@ -26,6 +25,7 @@ class KickEngine final
         : public oboe::AudioStreamDataCallback {
 
 public:
+
     /*
      * WAVを新しいバッファへデコードし、
      * 完成後に現在の音源と交換する。
@@ -46,8 +46,10 @@ public:
                 controlMutex
         );
 
-        auto newBuffer =
-                decodeWav(data, size);
+        auto newBuffer = decodeWav(
+                data,
+                size
+        );
 
         if (!newBuffer) {
             return false;
@@ -58,27 +60,16 @@ public:
         }
 
         /*
-         * 音源変更時は現在の再生を停止する。
+         * 新しい音源に切り替える。
+         *
+         * 再生状態の初期化は
+         * 音声コールバック側で行う。
          */
-        playing.store(
-                false,
-                std::memory_order_release
-        );
-
         retriggerRequested.store(
                 false,
                 std::memory_order_release
         );
 
-        playbackPosition.store(
-                0.0,
-                std::memory_order_release
-        );
-
-        /*
-         * コールバックが古いバッファを使用中でも、
-         * shared_ptrによって処理終了まで保持される。
-         */
         std::atomic_store_explicit(
                 &audioBuffer,
                 std::shared_ptr<const AudioBuffer>(
@@ -117,6 +108,11 @@ public:
      * ピッチを半音単位で設定する。
      */
     void setPitch(float semitones) {
+
+        if (!std::isfinite(semitones)) {
+            return;
+        }
+
         const float safeValue =
                 std::clamp(
                         semitones,
@@ -138,6 +134,7 @@ public:
             void *audioData,
             int32_t numFrames
     ) override {
+
         auto *output =
                 static_cast<float *>(audioData);
 
@@ -148,8 +145,7 @@ public:
          */
         std::fill(
                 output,
-                output +
-                numFrames * outputChannels,
+                output + numFrames * outputChannels,
                 0.0f
         );
 
@@ -162,26 +158,40 @@ public:
                         std::memory_order_acquire
                 );
 
+        /*
+         * 音源が変更された場合、
+         * 再生状態を初期化する。
+         */
+        if (buffer.get() != currentBuffer) {
+
+            currentBuffer = buffer.get();
+
+            position = 0.0;
+            oldPosition = 0.0;
+
+            playing = false;
+
+            fadeOutFramesRemaining = 0;
+
+            retriggerRequested.store(
+                    false,
+                    std::memory_order_release
+            );
+        }
+
         if (
                 !buffer ||
                 buffer->samples.empty() ||
                 buffer->frameCount < 2 ||
                 buffer->sampleRate <= 0
                 ) {
-            playing.store(
-                    false,
-                    std::memory_order_release
-            );
+            playing = false;
 
             return oboe::DataCallbackResult::Continue;
         }
 
         /*
-         * 再トリガー要求は、
-         * playingの早期リターンより先に処理する。
-         *
-         * ここが逆だと、停止中の最初のタップで
-         * 再生を開始できなくなる。
+         * 再トリガー要求を処理する。
          */
         if (
                 retriggerRequested.exchange(
@@ -189,51 +199,42 @@ public:
                         std::memory_order_acq_rel
                 )
                 ) {
-            if (
-                    playing.load(
-                            std::memory_order_acquire
-                    )
-                    ) {
+
+            if (playing) {
+
                 /*
-                 * 再生中なら短いフェードアウトを開始する。
+                 * 現在再生中の音を
+                 * 古い音として保持する。
                  */
-                if (!restartPending) {
-                    fadeOutFramesRemaining =
-                            DECLICK_FRAME_COUNT;
+                oldPosition = position;
 
-                    restartPending = true;
-                }
-            } else {
                 /*
-                 * 停止中なら先頭から再生開始する。
+                 * 古い音のフェードアウト開始。
                  */
-                playbackPosition.store(
-                        0.0,
-                        std::memory_order_release
-                );
-
-                fadeOutFramesRemaining = 0;
-
-                fadeInFramesRemaining =
+                fadeOutFramesRemaining =
                         DECLICK_FRAME_COUNT;
 
-                restartPending = false;
+            } else {
 
-                playing.store(
-                        true,
-                        std::memory_order_release
-                );
+                /*
+                 * 停止中なら古い音は存在しない。
+                 */
+                fadeOutFramesRemaining = 0;
             }
+
+            /*
+             * 新しい音を即座に先頭から再生する。
+             *
+             * フェードインは行わない。
+             */
+            position = 0.0;
+            playing = true;
         }
 
         /*
-         * 再トリガー処理後も停止中なら無音を返す。
+         * 停止中なら無音を返す。
          */
-        if (
-                !playing.load(
-                        std::memory_order_acquire
-                )
-                ) {
+        if (!playing) {
             return oboe::DataCallbackResult::Continue;
         }
 
@@ -248,12 +249,7 @@ public:
             return oboe::DataCallbackResult::Continue;
         }
 
-        double position =
-                playbackPosition.load(
-                        std::memory_order_acquire
-                );
-
-        const double currentPitch =
+        const auto currentPitch =
                 static_cast<double>(
                         pitchSemitones.load(
                                 std::memory_order_acquire
@@ -262,12 +258,6 @@ public:
 
         /*
          * 半音数から再生倍率を求める。
-         *
-         * -36半音 = 0.125倍
-         * -12半音 = 0.5倍
-         *   0半音 = 1倍
-         * +12半音 = 2倍
-         * +36半音 = 8倍
          */
         const double pitchRate =
                 std::pow(
@@ -276,7 +266,8 @@ public:
                 );
 
         /*
-         * 入力音源と出力端末のサンプルレート差も補正する。
+         * 入力音源と出力端末の
+         * サンプルレート差を補正する。
          */
         const double increment =
                 pitchRate *
@@ -287,193 +278,197 @@ public:
                         actualOutputSampleRate
                 );
 
+        /*
+         * 出力フレームを順番に生成する。
+         */
         for (
                 int32_t outputFrame = 0;
                 outputFrame < numFrames;
                 ++outputFrame
                 ) {
+
+            float leftSample = 0.0f;
+            float rightSample = 0.0f;
+
             /*
-             * 音源末尾へ到達。
+             * 新しい音を読み出す。
              */
             if (
-                    position >=
+                    position <
                     static_cast<double>(
                             buffer->frameCount - 1
                     )
                     ) {
-                playing.store(
-                        false,
-                        std::memory_order_release
+
+                readSample(
+                        *buffer,
+                        position,
+                        leftSample,
+                        rightSample
                 );
 
-                playbackPosition.store(
-                        0.0,
-                        std::memory_order_release
-                );
+                position += increment;
 
-                fadeOutFramesRemaining = 0;
-                fadeInFramesRemaining = 0;
-                restartPending = false;
-
-                break;
-            }
-
-            const size_t frameA =
-                    static_cast<size_t>(position);
-
-            const size_t frameB =
-                    std::min(
-                            frameA + 1,
-                            buffer->frameCount - 1
-                    );
-
-            const float fraction =
-                    static_cast<float>(
-                            position -
-                            static_cast<double>(
-                                    frameA
-                            )
-                    );
-
-            float leftA;
-            float rightA;
-            float leftB;
-            float rightB;
-
-            if (buffer->channelCount == 1) {
-                /*
-                 * モノラルを左右へ出力する。
-                 */
-                leftA =
-                        buffer->samples[frameA];
-
-                rightA = leftA;
-
-                leftB =
-                        buffer->samples[frameB];
-
-                rightB = leftB;
             } else {
+
                 /*
-                 * ステレオをLRのまま使用する。
+                 * 新しい音が終わった場合、
+                 * 古い音のフェードだけ残す。
                  */
-                leftA =
-                        buffer->samples[
-                                frameA * 2
-                        ];
-
-                rightA =
-                        buffer->samples[
-                                frameA * 2 + 1
-                        ];
-
-                leftB =
-                        buffer->samples[
-                                frameB * 2
-                        ];
-
-                rightB =
-                        buffer->samples[
-                                frameB * 2 + 1
-                        ];
+                playing = false;
             }
 
             /*
-             * ピッチ変更後の小数位置を線形補間する。
-             */
-            const float leftSample =
-                    leftA +
-                    (leftB - leftA) *
-                    fraction;
-
-            const float rightSample =
-                    rightA +
-                    (rightB - rightA) *
-                    fraction;
-
-            float envelope = 1.0f;
-
-            /*
-             * 再トリガー前のフェードアウト。
+             * 古い音のフェードアウト。
              */
             if (fadeOutFramesRemaining > 0) {
-                envelope *=
-                        static_cast<float>(
-                                fadeOutFramesRemaining
-                        ) /
-                        static_cast<float>(
-                                DECLICK_FRAME_COUNT
-                        );
+
+                float oldLeft = 0.0f;
+                float oldRight = 0.0f;
+
+                if (
+                        oldPosition <
+                        static_cast<double>(
+                                buffer->frameCount - 1
+                        )
+                        ) {
+
+                    readSample(
+                            *buffer,
+                            oldPosition,
+                            oldLeft,
+                            oldRight
+                    );
+
+                    /*
+                     * 古い音を徐々に小さくする。
+                     */
+                    const float fadeGain =
+                            static_cast<float>(
+                                    fadeOutFramesRemaining
+                            ) /
+                            static_cast<float>(
+                                    DECLICK_FRAME_COUNT
+                            );
+
+                    leftSample += oldLeft * fadeGain;
+                    rightSample += oldRight * fadeGain;
+
+                    oldPosition += increment;
+                }
 
                 --fadeOutFramesRemaining;
             }
 
             /*
-             * 再生開始時・再トリガー後の
-             * フェードイン。
+             * 出力。
+             *
+             * 新しい音にはフェードインを適用しない。
              */
-            if (fadeInFramesRemaining > 0) {
-                const float fadeInProgress =
-                        1.0f -
-                        (
-                                static_cast<float>(
-                                        fadeInFramesRemaining
-                                ) /
-                                static_cast<float>(
-                                        DECLICK_FRAME_COUNT
-                                )
-                        );
-
-                envelope *= fadeInProgress;
-
-                --fadeInFramesRemaining;
-            }
-
             output[outputFrame * 2] =
-                    leftSample * envelope;
+                    leftSample;
 
             output[outputFrame * 2 + 1] =
-                    rightSample * envelope;
-
-            position += increment;
+                    rightSample;
 
             /*
-             * フェードアウト終了後、
-             * 再生位置を先頭へ戻して
-             * フェードインを開始する。
+             * 両方の音が終了したら停止。
              */
             if (
-                    restartPending &&
+                    !playing &&
                     fadeOutFramesRemaining == 0
                     ) {
                 position = 0.0;
-
-                restartPending = false;
-
-                fadeInFramesRemaining =
-                        DECLICK_FRAME_COUNT;
+                oldPosition = 0.0;
+                break;
             }
         }
-
-        playbackPosition.store(
-                position,
-                std::memory_order_release
-        );
 
         return oboe::DataCallbackResult::Continue;
     }
 
 private:
+
     /*
-     * デクリック用のフェード長。
+     * デクリック用フェード長。
      *
      * 48 kHzの場合:
-     * 32フレーム  約0.67 ms
-     * 64フレーム  約1.33 ms
+     * 32フレーム 約0.67 ms
+     * 64フレーム 約1.33 ms
      * 128フレーム 約2.67 ms
      */
-    static constexpr int32_t DECLICK_FRAME_COUNT =
-            64;
+    static constexpr int32_t DECLICK_FRAME_COUNT = 64;
+
+    /*
+     * 指定位置からステレオサンプルを読み出す。
+     *
+     * モノラル・ステレオ両対応。
+     * 線形補間を使用する。
+     */
+    static void readSample(
+            const AudioBuffer &buffer,
+            double position,
+            float &left,
+            float &right
+    ) {
+
+        if (
+                position < 0.0 ||
+                position >=
+                static_cast<double>(
+                        buffer.frameCount - 1
+                )
+                ) {
+            left = 0.0f;
+            right = 0.0f;
+            return;
+        }
+
+        const auto frameA =
+                static_cast<size_t>(position);
+
+        const size_t frameB =
+                std::min(
+                        frameA + 1,
+                        buffer.frameCount - 1
+                );
+
+        const auto fraction =
+                static_cast<float>(
+                        position -
+                        static_cast<double>(frameA)
+                );
+
+        float leftA;
+        float rightA;
+        float leftB;
+        float rightB;
+
+        if (buffer.channelCount == 1) {
+
+            leftA = buffer.samples[frameA];
+            rightA = leftA;
+
+            leftB = buffer.samples[frameB];
+            rightB = leftB;
+
+        } else {
+
+            leftA = buffer.samples[frameA * 2];
+            rightA = buffer.samples[frameA * 2 + 1];
+
+            leftB = buffer.samples[frameB * 2];
+            rightB = buffer.samples[frameB * 2 + 1];
+        }
+
+        left =
+                leftA +
+                (leftB - leftA) * fraction;
+
+        right =
+                rightA +
+                (rightB - rightA) * fraction;
+    }
 
     /*
      * WAVをAudioBufferへデコードする。
@@ -488,6 +483,7 @@ private:
             const uint8_t *data,
             size_t size
     ) {
+
         if (
                 data == nullptr ||
                 size < 44 ||
@@ -509,6 +505,7 @@ private:
         size_t position = 12;
 
         while (position + 8 <= size) {
+
             const uint8_t *chunk =
                     data + position;
 
@@ -530,6 +527,7 @@ private:
                             4
                     ) == 0
                     ) {
+
                 if (chunkSize < 16) {
                     return nullptr;
                 }
@@ -556,6 +554,7 @@ private:
                         readUint16LittleEndian(
                                 formatData + 14
                         );
+
             } else if (
                     std::memcmp(
                             chunk,
@@ -563,11 +562,9 @@ private:
                             4
                     ) == 0
                     ) {
-                pcmData =
-                        data + position;
 
-                pcmByteCount =
-                        chunkSize;
+                pcmData = data + position;
+                pcmByteCount = chunkSize;
             }
 
             position += chunkSize;
@@ -576,6 +573,7 @@ private:
              * RIFFチャンクは偶数バイト境界。
              */
             if ((chunkSize & 1u) != 0u) {
+
                 if (position >= size) {
                     break;
                 }
@@ -599,12 +597,10 @@ private:
         }
 
         const size_t sampleCount =
-                pcmByteCount /
-                sizeof(int16_t);
+                pcmByteCount / sizeof(int16_t);
 
         const size_t frameCount =
-                sampleCount /
-                channelCount;
+                sampleCount / channelCount;
 
         if (frameCount < 2) {
             return nullptr;
@@ -627,14 +623,14 @@ private:
                         sampleRate
                 );
 
-        buffer->frameCount =
-                frameCount;
+        buffer->frameCount = frameCount;
 
         for (
                 size_t index = 0;
                 index < buffer->samples.size();
                 ++index
                 ) {
+
             const size_t byteIndex =
                     index * 2;
 
@@ -643,7 +639,7 @@ private:
                             pcmData + byteIndex
                     );
 
-            const int16_t signedSample =
+            const auto signedSample =
                     static_cast<int16_t>(
                             rawSample
                     );
@@ -664,7 +660,9 @@ private:
      * controlMutexを保持した状態で呼ぶ。
      */
     bool ensureStreamOpen() {
+
         if (stream) {
+
             const oboe::StreamState state =
                     stream->getState();
 
@@ -722,6 +720,7 @@ private:
                 result != oboe::Result::OK ||
                 !stream
                 ) {
+
             stream.reset();
 
             builder.setSharingMode(
@@ -749,6 +748,7 @@ private:
                 stream->requestStart();
 
         if (startResult != oboe::Result::OK) {
+
             stream->close();
             stream.reset();
 
@@ -758,9 +758,13 @@ private:
         return true;
     }
 
+    /*
+     * リトルエンディアンの16-bit整数を読む。
+     */
     static uint16_t readUint16LittleEndian(
             const uint8_t *data
     ) {
+
         return
                 static_cast<uint16_t>(data[0]) |
                 (
@@ -769,9 +773,13 @@ private:
                 );
     }
 
+    /*
+     * リトルエンディアンの32-bit整数を読む。
+     */
     static uint32_t readUint32LittleEndian(
             const uint8_t *data
     ) {
+
         return
                 static_cast<uint32_t>(data[0]) |
                 (
@@ -809,16 +817,8 @@ private:
             false
     };
 
-    std::atomic<bool> playing{
-            false
-    };
-
     std::atomic<float> pitchSemitones{
             0.0f
-    };
-
-    std::atomic<double> playbackPosition{
-            0.0
     };
 
     std::atomic<int32_t> outputSampleRate{
@@ -826,12 +826,23 @@ private:
     };
 
     /*
-     * 以下の3変数は音声コールバックだけが操作する。
+     * 以下は音声コールバックだけが操作する。
      */
-    int32_t fadeOutFramesRemaining = 0;
-    int32_t fadeInFramesRemaining = 0;
 
-    bool restartPending = false;
+    // 現在の音源を識別する。
+    const AudioBuffer *currentBuffer = nullptr;
+
+    // 新しい音の再生位置。
+    double position = 0.0;
+
+    // 古い音の再生位置。
+    double oldPosition = 0.0;
+
+    // 新しい音が再生中かどうか。
+    bool playing = false;
+
+    // 古い音のフェードアウト残りフレーム。
+    int32_t fadeOutFramesRemaining = 0;
 };
 
 /*
@@ -839,6 +850,9 @@ private:
  */
 static KickEngine engine;
 
+/*
+ * WAV読み込み。
+ */
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_example_gabbakickparty_MainActivity_nativeLoadWav(
@@ -846,6 +860,7 @@ Java_com_example_gabbakickparty_MainActivity_nativeLoadWav(
         jobject,
         jbyteArray wavBytes
 ) {
+
     if (wavBytes == nullptr) {
         return JNI_FALSE;
     }
@@ -869,12 +884,8 @@ Java_com_example_gabbakickparty_MainActivity_nativeLoadWav(
 
     const bool success =
             engine.loadWav(
-                    reinterpret_cast<
-                            const uint8_t *
-                            >(bytes),
-                    static_cast<size_t>(
-                            length
-                    )
+                    reinterpret_cast<const uint8_t *>(bytes),
+                    static_cast<size_t>(length)
             );
 
     env->ReleaseByteArrayElements(
@@ -888,6 +899,9 @@ Java_com_example_gabbakickparty_MainActivity_nativeLoadWav(
            : JNI_FALSE;
 }
 
+/*
+ * 再生・再トリガー。
+ */
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_example_gabbakickparty_MainActivity_nativePlay(
@@ -897,6 +911,9 @@ Java_com_example_gabbakickparty_MainActivity_nativePlay(
     engine.play();
 }
 
+/*
+ * ピッチ変更。
+ */
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_example_gabbakickparty_MainActivity_nativeSetPitch(
