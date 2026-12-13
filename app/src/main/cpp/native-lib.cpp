@@ -21,7 +21,8 @@ struct AudioBuffer {
     size_t frameCount = 0;
 };
 
-class KickEngine final : public oboe::AudioStreamDataCallback {
+class KickEngine final : public oboe::AudioStreamDataCallback,
+                         public oboe::AudioStreamErrorCallback {
 public:
     bool loadWav(const uint8_t *data, size_t size) {
         if (!data || size < 44) return false;
@@ -52,6 +53,33 @@ public:
                              std::memory_order_release);
     }
 
+    // Oboe calls this on a separate thread after closing a disconnected stream.
+    // Never close or reopen a stream from onAudioReady().
+    void onErrorAfterClose(oboe::AudioStream *closedStream,
+                           oboe::Result error) override {
+        __android_log_print(ANDROID_LOG_WARN, "GabbaKickParty",
+                            "Audio stream closed: %s",
+                            oboe::convertToText(error));
+
+        std::lock_guard<std::mutex> lock(controlMutex);
+        if (!stream || stream.get() != closedStream) return;
+
+        // Keep the old wrapper alive until this callback has returned.
+        // Oboe has already closed its underlying native stream.
+        auto oldStream = std::move(stream);
+        outputSampleRate.store(0, std::memory_order_release);
+        resetPlaybackRequested.store(true, std::memory_order_release);
+        retriggerRequested.store(false, std::memory_order_release);
+
+        if (ensureStreamOpen()) {
+            __android_log_print(ANDROID_LOG_INFO, "GabbaKickParty",
+                                "Audio stream recovered");
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, "GabbaKickParty",
+                                "Audio stream recovery failed");
+        }
+    }
+
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream *audioStream,
                                           void *audioData,
                                           int32_t numFrames) override {
@@ -60,6 +88,13 @@ public:
 
         const auto buffer = std::atomic_load_explicit(
                 &audioBuffer, std::memory_order_acquire);
+        // A new stream starts with a fresh voice, not the old playback tail.
+        if (resetPlaybackRequested.exchange(false, std::memory_order_acq_rel)) {
+            position = 0.0;
+            oldPosition = 0.0;
+            playing = false;
+            fadeOutFramesRemaining = 0;
+        }
         if (buffer.get() != currentBuffer) {
             currentBuffer = buffer.get();
             position = 0.0;
@@ -333,6 +368,7 @@ private:
         builder.setUsage(oboe::Usage::Game);
         builder.setContentType(oboe::ContentType::Music);
         builder.setDataCallback(this);
+        builder.setErrorCallback(this);
 
         oboe::Result result = builder.openStream(stream);
         if (result != oboe::Result::OK || !stream) {
@@ -364,6 +400,7 @@ private:
     std::shared_ptr<oboe::AudioStream> stream;
     std::shared_ptr<const AudioBuffer> audioBuffer;
     std::atomic<bool> retriggerRequested{false};
+    std::atomic<bool> resetPlaybackRequested{false};
     std::atomic<float> pitchSemitones{0.0f};
     std::atomic<int32_t> outputSampleRate{0};
     // Audio callback thread only:
